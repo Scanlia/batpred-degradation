@@ -77,9 +77,9 @@ class LoadMLComponent(ComponentBase):
 
         self.ml_learning_rate = 0.001
         self.ml_epochs_initial = 100
-        self.ml_epochs_update = 30
+        self.ml_epochs_update = int(self.get_arg("load_ml_epochs_update", 10))
         self.ml_patience_initial = 10
-        self.ml_patience_update = 10
+        self.ml_patience_update = int(self.get_arg("load_ml_patience_update", 3))
         self.ml_min_days = 1
         self.ml_validation_threshold = float(self.get_arg("load_ml_validation_threshold", 2.0))
         self.ml_time_decay_days = 30
@@ -1074,10 +1074,21 @@ class LoadMLComponent(ComponentBase):
         # Lock released - event loop is free during training
 
         try:
+            # train_curriculum() and train() are CPU-bound NumPy (no awaits). Run them in a worker
+            # thread via asyncio.to_thread so the AppDaemon event loop stays responsive
+            # and Predbat keeps completing plan cycles during the retrain (otherwise the
+            # loop freezes for the whole train and predbat.status goes stale -> HA
+            # "offline" alerts). Safe against the fork+BLAS lockup: load_ml_calculating
+            # stays True for the duration, so plan.py disables its multiprocessing pool
+            # and runs single-threaded while we train (plan.py:~1159). Predbat never
+            # reads self.predictor here (load_ml_source drives the plan, not this), and
+            # this coroutine awaits the training before its own predict, so nothing
+            # touches the model concurrently.
             if is_initial:
                 # Curriculum: progressively expand the training window from oldest week
                 # forward so the model learns gradually from historical structure.
-                val_mae = self.predictor.train_curriculum(
+                val_mae = await asyncio.to_thread(
+                    self.predictor.train_curriculum,
                     load_data_snap,
                     now_utc_snap,
                     pv_minutes=pv_data_snap,
@@ -1097,7 +1108,8 @@ class LoadMLComponent(ComponentBase):
                 # One pass over the full dataset. The weights are already trained, so there is nothing for a
                 # curriculum to build up: its windows leave out the newest days, which are what a fine-tune is
                 # for, and each costs as much as this whole pass (GH#3896)
-                val_mae = self.predictor.train(
+                val_mae = await asyncio.to_thread(
+                    self.predictor.train,
                     load_data_snap,
                     now_utc_snap,
                     pv_minutes=pv_data_snap,
